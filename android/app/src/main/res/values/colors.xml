@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="splash_background">#FFF8F5</color>
+    <color name="splash_background_dark">#1B1315</color>
+    <color name="icon_bg_brand">#6B4A3F</color>
+    <color name="icon_bg_blue">#3F5AA9</color>
+    <color name="icon_bg_indigo">#6750A4</color>
+    <color name="icon_bg_teal">#00696E</color>
+    <color name="icon_bg_green">#2E6B4F</color>
+    <color name="icon_bg_orange">#8B5000</color>
+    <color name="icon_bg_rose">#9C4146</color>
+    <color name="icon_bg_gray">#5B5D72</color>
+</resources>
