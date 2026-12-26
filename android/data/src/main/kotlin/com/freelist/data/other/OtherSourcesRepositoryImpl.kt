@@ -198,7 +198,7 @@ class OtherSourcesRepositoryImpl @Inject constructor(
         val pluginKey = pluginBookKeyOf(feedId)
         if (pluginKey != null) {
             val parsed = decodePluginBookKey(pluginKey) ?: return null
-            val (sourceId, bookUrl) = parsed
+            val (sourceId, bookUrl, keyTitle) = parsed
             val cached = pluginBookCache[pluginKey]
             return withContext(Dispatchers.IO) {
                 val detail = runCatching {
@@ -209,7 +209,7 @@ class OtherSourcesRepositoryImpl @Inject constructor(
                 ContentCollection(
                     id = collectionId(feedId),
                     sourceType = SourceType.RSS,
-                    title = detail?.title ?: fallback?.title ?: "加载中…",
+                    title = detail?.title?.takeIf { it.isNotBlank() } ?: fallback?.title?.takeIf { it.isNotBlank() } ?: keyTitle?.takeIf { it.isNotBlank() } ?: "插件听书",
                     author = detail?.author ?: fallback?.author,
                     coverUrl = detail?.coverUrl ?: fallback?.coverUrl,
                     description = detail?.intro ?: fallback?.intro,
@@ -230,7 +230,7 @@ class OtherSourcesRepositoryImpl @Inject constructor(
     override suspend fun feedItems(feedId: String): List<PlayableItem> {
         val pluginKey = pluginBookKeyOf(feedId)
         if (pluginKey != null) {
-            val (sourceId, bookUrl) = decodePluginBookKey(pluginKey) ?: return emptyList()
+            val (sourceId, bookUrl, keyTitle) = decodePluginBookKey(pluginKey) ?: return emptyList()
             return withContext(Dispatchers.IO) {
                 val info = pluginManager.sources().firstOrNull { it.id == sourceId }
                 val cached = pluginBookCache[pluginKey]
@@ -244,7 +244,7 @@ class OtherSourcesRepositoryImpl @Inject constructor(
                 }.onFailure { Timber.tag("Plugin").w(it, "插件章节加载失败：%s", jsErrorMessage(it)) }.getOrNull()
                     ?: return@withContext emptyList()
                 val cid = collectionId(feedId)
-                val collectionTitle = detail.title ?: cached?.title ?: info?.name ?: "插件内容"
+                val collectionTitle = detail.title?.takeIf { it.isNotBlank() } ?: cached?.title ?: keyTitle?.takeIf { it.isNotBlank() } ?: info?.name ?: "插件内容"
                 val author = detail.author ?: cached?.author
                 val cover = detail.coverUrl ?: cached?.coverUrl
                 detail.episodes.mapIndexed { index, ep ->
@@ -479,7 +479,7 @@ class OtherSourcesRepositoryImpl @Inject constructor(
     )
 
     private fun PluginBook.toPluginCollection(): ContentCollection {
-        val key = encodePluginBookKey(sourceId, bookUrl)
+        val key = encodePluginBookKey(sourceId, bookUrl, title)
         pluginBookCache[key] = this
         return ContentCollection(
             id = collectionId(key),
@@ -495,21 +495,26 @@ class OtherSourcesRepositoryImpl @Inject constructor(
         )
     }
 
-    private fun encodePluginBookKey(sourceId: String, bookUrl: String): String {
-        val encoded = Base64.getUrlEncoder().withoutPadding().encodeToString(bookUrl.toByteArray(Charsets.UTF_8))
-        return "$PLUGIN_BOOK_PREFIX$sourceId:$encoded"
+    private fun encodePluginBookKey(sourceId: String, bookUrl: String, title: String = ""): String {
+        val enc = Base64.getUrlEncoder().withoutPadding()
+        val encodedUrl = enc.encodeToString(bookUrl.toByteArray(Charsets.UTF_8))
+        val suffix = if (title.isBlank()) "" else ":" + enc.encodeToString(title.toByteArray(Charsets.UTF_8))
+        return "$PLUGIN_BOOK_PREFIX$sourceId:$encodedUrl$suffix"
     }
 
-    private fun decodePluginBookKey(pluginKey: String): Pair<String, String>? {
+    private fun decodePluginBookKey(pluginKey: String): Triple<String, String, String?>? {
         val rest = pluginKey.removePrefix(PLUGIN_BOOK_PREFIX)
         val sep = rest.indexOf(':')
         if (sep <= 0 || sep >= rest.lastIndex) return null
         val sourceId = rest.substring(0, sep)
-        val encoded = rest.substring(sep + 1)
-        val bookUrl = runCatching {
-            String(Base64.getUrlDecoder().decode(encoded), Charsets.UTF_8)
-        }.getOrNull() ?: return null
-        return sourceId to bookUrl
+        val tail = rest.substring(sep + 1)
+        val titleSep = tail.indexOf(':')
+        val encoded = if (titleSep >= 0) tail.substring(0, titleSep) else tail
+        val encodedTitle = if (titleSep >= 0 && titleSep < tail.lastIndex) tail.substring(titleSep + 1) else null
+        val decoder = Base64.getUrlDecoder()
+        val bookUrl = runCatching { String(decoder.decode(encoded), Charsets.UTF_8) }.getOrNull() ?: return null
+        val title = encodedTitle?.let { runCatching { String(decoder.decode(it), Charsets.UTF_8) }.getOrNull() }
+        return Triple(sourceId, bookUrl, title)
     }
 
     /** 把发现页传入的 feedId（rss: 前缀已剥离）转换成插件书籍 key；普通 RSS 返回 null */
