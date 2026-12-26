@@ -52,6 +52,7 @@ internal class WebViewRenderer(private val context: Context) {
                 settings.loadWithOverviewMode = true
                 settings.useWideViewPort = true
                 settings.mediaPlaybackRequiresUserGesture = false
+                settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 settings.javaScriptCanOpenWindowsAutomatically = true
                 settings.userAgentString = if (nativeUA) userAgent() else if (desktop) DESKTOP_UA else MOBILE_UA
                 val requests = CopyOnWriteArrayList<String>()

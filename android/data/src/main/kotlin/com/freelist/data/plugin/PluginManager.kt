@@ -647,12 +647,12 @@ class PluginManager @Inject constructor(
             return cleaned.ifBlank { "plugin" }
         }
 
-        private fun sha1Hex(text: String): String {
-            val digest = MessageDigest.getInstance("SHA-1").digest(text.toByteArray(Charsets.UTF_8))
-            return digest.joinToString("") { "%02x".format(it) }
-        }
-
     }
+}
+
+private fun sha1Hex(text: String): String {
+    val digest = MessageDigest.getInstance("SHA-1").digest(text.toByteArray(Charsets.UTF_8))
+    return digest.joinToString("") { "%02x".format(it) }
 }
 
 internal fun jsErrorMessage(t: Throwable): String {
@@ -665,6 +665,7 @@ internal fun jsErrorMessage(t: Throwable): String {
                 value?.toString().orEmpty()
             }
         }
+        is org.mozilla.javascript.WrappedException -> jsErrorMessage(t.wrappedException)
         else -> t.message.orEmpty()
     }
     return raw.trim().ifBlank { "插件执行失败" }

@@ -253,7 +253,8 @@ internal class PluginHost(
             "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,application/javascript,*/*;q=0.7"
         )
         builder.header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.6")
-        options.headers.forEach { (k, v) -> if (!k.equals("User-Agent", true)) builder.header(k, v) }
+        // 调用方显式传入的请求头（尤其是 Cloudflare 验证后绑定的真实 UA / Cookie）优先于默认值
+        options.headers.forEach { (k, v) -> builder.header(k, v) }
         if (!range.isNullOrBlank()) builder.header("Range", range)
         val method = options.method
         val bodyText = options.body
@@ -452,6 +453,7 @@ internal class PluginHost(
                 for (candidate in candidates) {
                     if (!tested.add(candidate)) continue
                     if (!candidate.startsWith("http")) continue
+                    if (candidate == url) continue
                     if (validateFn != null) {
                         val ok = runCatching {
                             val value = validateFn.call(cx, scope, scope, arrayOf<Any?>(candidate))
@@ -525,8 +527,6 @@ internal class PluginHost(
             override fun call(cx: JsContext, scope: Scriptable, thisObj: Scriptable, args: Array<Any?>): Any? {
                 return try {
                     body(cx, scope, args)
-                } catch (e: JavaScriptException) {
-                    throw e
                 } catch (e: JsHostError) {
                     throwJsError(cx, scope, e.message ?: "请求失败", e.status)
                 } catch (t: Throwable) {
@@ -541,7 +541,8 @@ internal class PluginHost(
         val error = errorCtor?.construct(cx, scope, arrayOf<Any?>(message)) as? Scriptable
             ?: cx.newObject(scope).also { ScriptableObject.putProperty(it, "message", message) }
         if (status != null) ScriptableObject.putProperty(error, "status", status.toDouble())
-        throw JavaScriptException(error, "", 0)
+        // 直接抛 JavaScriptException 会绕过脚本内的 try/catch；通过 throwAsScriptRuntimeEx 才能被 JS 捕获为 Error 对象
+        throw JsContext.throwAsScriptRuntimeEx(JavaScriptException(error, "host", 0))
     }
 
     private fun argStr(args: Array<Any?>, index: Int): String {
