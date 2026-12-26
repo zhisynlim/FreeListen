@@ -39,4 +39,8 @@ dependencies {
     implementation(libs.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.timber)
+
+    // ShunSources JS 插件宿主
+    implementation(libs.rhino)
+    implementation(libs.jsoup)
 }

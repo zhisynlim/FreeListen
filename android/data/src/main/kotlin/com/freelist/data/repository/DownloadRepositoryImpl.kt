@@ -180,7 +180,7 @@ class DownloadRepositoryImpl @Inject constructor(
         )
         jobs[item.id] = scope.launch {
             downloadPermits.withPermit {
-                runDownload(item.id, url, part, target, isPrecache)
+                runDownload(item.id, url, item.audioHeaders.orEmpty(), part, target, isPrecache)
             }
         }
     }
@@ -253,7 +253,14 @@ class DownloadRepositoryImpl @Inject constructor(
     // 下载执行
     // ---------------------------------------------------------------------
 
-    private suspend fun runDownload(itemId: String, url: String, part: File, target: File, isPrecache: Boolean) {
+    private suspend fun runDownload(
+        itemId: String,
+        url: String,
+        headers: Map<String, String>,
+        part: File,
+        target: File,
+        isPrecache: Boolean
+    ) {
         val record = downloadDao.getDownloadById(itemId)
         val currentJob = currentCoroutineContext()[Job]
         try {
@@ -270,6 +277,9 @@ class DownloadRepositoryImpl @Inject constructor(
                     .header("Referer", BILI_REFERER)
             } else {
                 requestBuilder.header("User-Agent", HTTP_USER_AGENT)
+            }
+            headers.forEach { (name, value) ->
+                if (name.isNotBlank() && value.isNotBlank()) requestBuilder.header(name, value)
             }
             val request = requestBuilder.build()
             val call = okHttpClient.newCall(request)

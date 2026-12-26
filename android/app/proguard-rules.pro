@@ -7,3 +7,13 @@
 -keep class com.freelist.database.** { *; }
 
 # Hilt / Dagger、Media3、OkHttp、Coil 等官方库均自带 consumer 规则，无需额外保留
+
+
+# --- ShunSources JS 插件宿主（Rhino + jsoup）---
+-keep class org.mozilla.javascript.** { *; }
+-dontwarn org.mozilla.javascript.**
+-dontwarn java.awt.**
+-dontwarn javax.swing.**
+-dontwarn java.beans.**
+-keep class org.jsoup.** { *; }
+-dontwarn org.jsoup.**

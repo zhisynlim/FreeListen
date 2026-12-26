@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.freelist.common.Result
 import com.freelist.common.displayMessage
 import com.freelist.domain.model.DownloadStatus
+import com.freelist.domain.model.InstalledPlugin
 import com.freelist.domain.model.RssFeed
 import com.freelist.domain.repository.AppSettingsRepository
 import com.freelist.domain.repository.DownloadRepository
@@ -19,6 +20,7 @@ import javax.inject.Inject
 
 data class ContentManagementUiState(
     val feeds: List<RssFeed> = emptyList(),
+    val plugins: List<InstalledPlugin> = emptyList(),
     val isBusy: Boolean = false,
     val message: String? = null,
     val isError: Boolean = false,
@@ -43,6 +45,11 @@ class ContentManagementViewModel @Inject constructor(
         viewModelScope.launch {
             otherSourcesRepository.observeFeeds().collect { feeds ->
                 _uiState.update { it.copy(feeds = feeds) }
+            }
+        }
+        viewModelScope.launch {
+            otherSourcesRepository.observePlugins().collect { plugins ->
+                _uiState.update { it.copy(plugins = plugins) }
             }
         }
         viewModelScope.launch {
@@ -154,6 +161,45 @@ class ContentManagementViewModel @Inject constructor(
                     it.copy(isBusy = false, message = result.error.displayMessage(), isError = true)
                 }
             }
+        }
+    }
+
+    /** 导入本地 ZIP 插件包（ShunSources 的 manifest.json + JS 脚本）或旧 JSON feeds 插件 */
+    fun importPluginBytes(bytes: ByteArray, fallbackName: String?) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, message = null, isError = false) }
+            when (val result = otherSourcesRepository.importPluginZip(bytes, fallbackName)) {
+                is Result.Success -> _uiState.update {
+                    it.copy(isBusy = false, message = result.data, isError = false)
+                }
+
+                is Result.Failure -> _uiState.update {
+                    it.copy(isBusy = false, message = result.error.displayMessage(), isError = true)
+                }
+            }
+        }
+    }
+
+    /** 通过网址下载并导入 ZIP 插件包 */
+    fun importPluginUrl(url: String) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBusy = true, message = null, isError = false) }
+            when (val result = otherSourcesRepository.importPluginUrl(url)) {
+                is Result.Success -> _uiState.update {
+                    it.copy(isBusy = false, message = result.data, isError = false)
+                }
+
+                is Result.Failure -> _uiState.update {
+                    it.copy(isBusy = false, message = result.error.displayMessage(), isError = true)
+                }
+            }
+        }
+    }
+
+    fun removePlugin(plugin: InstalledPlugin) {
+        viewModelScope.launch {
+            otherSourcesRepository.removePlugin(plugin.id)
+            _uiState.update { it.copy(message = "已移除插件「${plugin.name}」", isError = false) }
         }
     }
 

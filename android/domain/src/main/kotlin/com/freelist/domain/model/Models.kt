@@ -173,3 +173,14 @@ data class QueueEntry(
     val itemId: String,
     val order: Int
 )
+/** 已安装的 JS 插件包（如 ShunSources：manifest.json + 多个听书源脚本） */
+data class InstalledPlugin(
+    val id: String,
+    val name: String,
+    val version: String,
+    val author: String?,
+    val description: String?,
+    val sourceCount: Int,
+    val enabledSourceCount: Int
+)
+

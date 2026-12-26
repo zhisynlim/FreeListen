@@ -19,6 +19,7 @@ import com.freelist.domain.repository.BilibiliRepository
 import com.freelist.domain.repository.BookmarkRepository
 import com.freelist.domain.repository.DownloadRepository
 import com.freelist.domain.repository.LibraryRepository
+import com.freelist.domain.repository.OtherSourcesRepository
 import com.freelist.domain.repository.XimalayaRepository
 import com.freelist.player.controller.PlayerController
 import com.freelist.player.model.PlayerState
@@ -41,6 +42,7 @@ class PlayerViewModel @Inject constructor(
     private val libraryRepository: LibraryRepository,
     private val ximalayaRepository: XimalayaRepository,
     private val bilibiliRepository: BilibiliRepository,
+    private val otherSourcesRepository: OtherSourcesRepository,
     private val bookmarkRepository: BookmarkRepository,
     private val downloadRepository: DownloadRepository,
     private val appSettingsRepository: AppSettingsRepository,
@@ -449,12 +451,11 @@ class PlayerViewModel @Inject constructor(
     }
 
     /** 未加入书架时向对应平台补全合集信息（B 站 / 喜马拉雅） */
-    private suspend fun fetchRemoteCollection(collectionId: String): ContentCollection? =
-        if (collectionId.startsWith("bili:")) {
-            bilibiliRepository.collectionDetail(collectionId.removePrefix("bili:"))
-        } else {
-            ximalayaRepository.albumDetail(collectionId)
-        }
+    private suspend fun fetchRemoteCollection(collectionId: String): ContentCollection? = when {
+        collectionId.startsWith("bili:") -> bilibiliRepository.collectionDetail(collectionId.removePrefix("bili:"))
+        collectionId.startsWith("rss:") -> otherSourcesRepository.feedDetail(collectionId.removePrefix("rss:"))
+        else -> ximalayaRepository.albumDetail(collectionId)
+    }
 
     private fun buildFallbackCollection(item: PlayableItem, itemCount: Int): ContentCollection =
         ContentCollection(
@@ -607,6 +608,10 @@ class PlayerViewModel @Inject constructor(
 
     /** 条目缺播放地址时先向平台解析（付费或下架内容返回 null） */
     private suspend fun resolvePlayable(item: PlayableItem): PlayableItem? {
+        if (item.id.startsWith("plugin:")) {
+            val resolved = runCatching { otherSourcesRepository.resolveAudio(item) }.getOrNull() ?: return null
+            return item.copy(audioUrl = resolved.url, audioHeaders = resolved.headers)
+        }
         val direct = item.audioUrl
         if (!direct.isNullOrBlank() &&
             (direct.startsWith("file://") || direct.startsWith("content://"))) {

@@ -2,6 +2,7 @@ package com.freelist.domain.repository
 
 import com.freelist.common.Result
 import com.freelist.domain.model.ContentCollection
+import com.freelist.domain.model.InstalledPlugin
 import com.freelist.domain.model.PlayableItem
 import com.freelist.domain.model.RssFeed
 import kotlinx.coroutines.flow.Flow
@@ -34,4 +35,23 @@ interface OtherSourcesRepository {
     suspend fun feedDetail(feedId: String): ContentCollection?
 
     suspend fun feedItems(feedId: String): List<PlayableItem>
+
+    // ---------------------------------------------------------------- JS 插件包（ShunSources）
+
+    /** 已安装的插件包列表 */
+    fun observePlugins(): Flow<List<InstalledPlugin>>
+
+    /** 导入 ZIP 插件包（manifest.json + JS 脚本）；非 ZIP 文本按旧 JSON feeds 插件处理 */
+    suspend fun importPluginZip(bytes: ByteArray, fallbackName: String? = null): Result<String>
+
+    /** 从网址下载并导入插件（ZIP 或旧 JSON feeds） */
+    suspend fun importPluginUrl(url: String): Result<String>
+
+    suspend fun removePlugin(pluginId: String)
+
+    /** 发现页「其他来源」首屏合集（RSS 订阅 + 插件源分类首屏书籍） */
+    suspend fun hotCollections(): List<ContentCollection>
+
+    /** 解析插件章节的音频地址与请求头 */
+    suspend fun resolveAudio(item: PlayableItem): ResolvedAudio?
 }

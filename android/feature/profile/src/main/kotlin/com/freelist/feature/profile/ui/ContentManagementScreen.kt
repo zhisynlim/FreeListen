@@ -47,6 +47,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import com.freelist.domain.model.InstalledPlugin
 import com.freelist.domain.model.RssFeed
 
 /** 独立的内容源管理页（保留给旧的二级入口；设置内已并入「账号和内容」的内容源分段） */
@@ -77,21 +78,25 @@ internal fun ContentManagementBody(
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
     var showAddDialog by remember { mutableStateOf(false) }
+    var showPluginDialog by remember { mutableStateOf(false) }
     var pendingAction by remember { mutableStateOf("") }
 
     val openDocument = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
-        val content = runCatching {
-            context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+        val bytes = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
         }.getOrNull()
-        if (content.isNullOrBlank()) {
-            viewModel.reportError("读取所选文件失败，请确认文件可访问且为文本格式")
+        if (bytes == null || bytes.isEmpty()) {
+            viewModel.reportError("读取所选文件失败，请确认文件可访问")
         } else if (pendingAction == "plugin") {
-            viewModel.importPlugin(content)
+            val displayName = runCatching { uri.lastPathSegment?.substringAfterLast('/') }.getOrNull()
+            viewModel.importPluginBytes(bytes, displayName)
         } else {
-            viewModel.importOpml(content)
+            val content = String(bytes, Charsets.UTF_8)
+            if (content.isBlank()) viewModel.reportError("读取所选文件失败，请确认文件可访问")
+            else viewModel.importOpml(content)
         }
     }
 
@@ -103,7 +108,7 @@ internal fun ContentManagementBody(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text(
-            text = "导入 RSS / Atom 订阅、OPML 列表或 JSON 插件后，它们会作为「其他来源」内容源，在发现页与喜马拉雅、哔哩哔哩并列可选。",
+            text = "导入 RSS / Atom 订阅、OPML 列表、ShunSources ZIP 插件或 JSON 插件后，它们会作为「其他来源」内容源，在发现页与喜马拉雅、哔哩哔哩并列可选。",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(horizontal = 4.dp)
@@ -137,10 +142,7 @@ internal fun ContentManagementBody(
                         modifier = Modifier.weight(1f)
                     ) { Text("导入 OPML") }
                     OutlinedButton(
-                        onClick = {
-                            pendingAction = "plugin"
-                            openDocument.launch(arrayOf("application/json", "text/plain", "*/*"))
-                        },
+                        onClick = { showPluginDialog = true },
                         enabled = !state.isBusy,
                         modifier = Modifier.weight(1f)
                     ) { Text("导入插件") }
@@ -151,7 +153,7 @@ internal fun ContentManagementBody(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "插件文件为 JSON：{\"name\": \"插件名\", \"feeds\": [\"RSS 链接\", …]}；可同时包含多个订阅源。",
+                        text = "插件支持 ShunSources 的 ZIP 包（manifest.json + JS 听书源脚本，如 Sources-v5.7.zip），可输入插件链接或选择本地 ZIP 文件导入；也兼容旧的 JSON feeds 插件。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
@@ -161,10 +163,24 @@ internal fun ContentManagementBody(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.size(8.dp))
-                        Text("正在抓取内容源…", style = MaterialTheme.typography.bodyMedium)
+                        Text("正在处理内容源…", style = MaterialTheme.typography.bodyMedium)
                     }
                 }
                 SettingsMessageBanner(message = state.message, isError = state.isError)
+            }
+        }
+
+        if (state.plugins.isNotEmpty()) {
+            SettingsSectionHeader(
+                title = "已导入的插件",
+                subtitle = "共 ${state.plugins.size} 个插件 · ${state.plugins.sumOf { it.sourceCount }} 个听书源"
+            )
+            state.plugins.forEach { plugin ->
+                PluginCard(
+                    plugin = plugin,
+                    busy = state.isBusy,
+                    onRemove = { viewModel.removePlugin(plugin) }
+                )
             }
         }
 
@@ -227,6 +243,92 @@ internal fun ContentManagementBody(
             },
             dismissButton = {
                 TextButton(onClick = { showAddDialog = false }) { Text("取消") }
+            }
+        )
+    }
+
+    if (showPluginDialog) {
+        var pluginUrl by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showPluginDialog = false },
+            title = { Text("导入插件") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "输入插件 ZIP 下载地址，例如 https://gitee.com/whykan/ssxz/raw/master/Sources-v5.7.zip；也可以直接选择本地 ZIP 文件。",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    OutlinedTextField(
+                        value = pluginUrl,
+                        onValueChange = { pluginUrl = it },
+                        label = { Text("插件链接") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showPluginDialog = false
+                        viewModel.importPluginUrl(pluginUrl)
+                    },
+                    enabled = pluginUrl.isNotBlank()
+                ) { Text("从网址导入") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(
+                        onClick = {
+                            showPluginDialog = false
+                            pendingAction = "plugin"
+                            openDocument.launch(arrayOf("application/zip", "application/x-zip-compressed", "application/json", "text/plain", "*/*"))
+                        }
+                    ) { Text("选择 ZIP 文件") }
+                    TextButton(onClick = { showPluginDialog = false }) { Text("取消") }
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun PluginCard(
+    plugin: InstalledPlugin,
+    busy: Boolean,
+    onRemove: () -> Unit
+) {
+    SettingsCard {
+        ListItem(
+            colors = ListItemDefaults.colors(containerColor = Color.Transparent),
+            leadingContent = {
+                SettingsIconBubble(icon = Icons.Rounded.AddLink)
+            },
+            headlineContent = {
+                Text(
+                    text = "${plugin.name} v${plugin.version}",
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 2
+                )
+            },
+            supportingContent = {
+                Text(
+                    text = buildString {
+                        append("${plugin.sourceCount} 个听书源")
+                        plugin.author?.let { append(" · $it") }
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            trailingContent = {
+                IconButton(onClick = onRemove, enabled = !busy) {
+                    Icon(
+                        imageVector = Icons.Rounded.DeleteOutline,
+                        contentDescription = "移除插件${plugin.name}"
+                    )
+                }
             }
         )
     }

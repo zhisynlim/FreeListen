@@ -19,6 +19,7 @@ import com.freelist.domain.repository.BilibiliRepository
 import com.freelist.domain.repository.DownloadRepository
 import com.freelist.domain.repository.LibraryRepository
 import com.freelist.domain.repository.OtherSourcesRepository
+import com.freelist.domain.repository.ResolvedAudio
 import com.freelist.domain.repository.XimalayaRepository
 import com.freelist.player.controller.PlayerController
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -358,16 +359,16 @@ class DiscoverViewModel @Inject constructor(
         val tracks = _uiState.value.albumTracks
         var tapped = tracks.firstOrNull { it.id == track.id } ?: track
         val tappedLocal = runCatching { downloadRepository.localUri(tapped.id) }.getOrNull()
-        val needsFreshResolve = platform == SourcePlatform.XIMALAYA || tapped.audioUrl.isNullOrBlank()
+        val needsFreshResolve = platform == SourcePlatform.XIMALAYA || tapped.id.startsWith("plugin:") || tapped.audioUrl.isNullOrBlank()
         if (tappedLocal == null && needsFreshResolve) {
-            val resolved = runCatching { resolvePlayUrl(platform, tapped) }.getOrNull()
-            if (resolved.isNullOrBlank() && tapped.audioUrl.isNullOrBlank()) {
+            val resolved = runCatching { resolvePlayMedia(platform, tapped) }.getOrNull()
+            if (resolved == null && tapped.audioUrl.isNullOrBlank()) {
                 _uiState.update {
                     it.copy(message = "《${tapped.title}》为付费或已下架内容，暂无公开播放地址")
                 }
                 return
             }
-            if (!resolved.isNullOrBlank()) tapped = tapped.copy(audioUrl = resolved)
+            if (resolved != null) tapped = tapped.copy(audioUrl = resolved.url, audioHeaders = resolved.headers)
         }
         val baseList = tracks.ifEmpty { listOf(tapped) }.map { item ->
             val source = if (item.id == tapped.id) tapped else item
@@ -493,13 +494,13 @@ class DiscoverViewModel @Inject constructor(
                 author = track.author ?: album?.author,
                 coverUrl = track.coverUrl ?: album?.coverUrl
             )
-            if (ready.audioUrl.isNullOrBlank()) {
-                val resolved = runCatching { resolvePlayUrl(_uiState.value.sourcePlatform, ready) }.getOrNull()
-                if (resolved.isNullOrBlank()) {
+            if (ready.audioUrl.isNullOrBlank() || ready.id.startsWith("plugin:")) {
+                val resolved = runCatching { resolvePlayMedia(_uiState.value.sourcePlatform, ready) }.getOrNull()
+                if (resolved == null || resolved.url.isBlank()) {
                     _uiState.update { it.copy(message = "《${track.title}》暂无公开音源，无法下载") }
                     return@launch
                 }
-                ready = ready.copy(audioUrl = resolved)
+                ready = ready.copy(audioUrl = resolved.url, audioHeaders = resolved.headers)
             }
             runCatching { downloadRepository.startDownload(ready) }
                 .onFailure { _uiState.update { it.copy(message = "无法开始下载") } }
@@ -554,13 +555,13 @@ class DiscoverViewModel @Inject constructor(
                 author = track.author ?: album?.author,
                 coverUrl = track.coverUrl ?: album?.coverUrl
             )
-            if (ready.audioUrl.isNullOrBlank()) {
-                val resolved = runCatching { resolvePlayUrl(platform, ready) }.getOrNull()
-                if (resolved.isNullOrBlank()) {
+            if (ready.audioUrl.isNullOrBlank() || ready.id.startsWith("plugin:")) {
+                val resolved = runCatching { resolvePlayMedia(platform, ready) }.getOrNull()
+                if (resolved == null || resolved.url.isBlank()) {
                     skipped++
                     continue
                 }
-                ready = ready.copy(audioUrl = resolved)
+                ready = ready.copy(audioUrl = resolved.url, audioHeaders = resolved.headers)
             }
             val ok = runCatching { downloadRepository.startDownload(ready) }.isSuccess
             if (ok) started++ else skipped++
@@ -641,20 +642,8 @@ class DiscoverViewModel @Inject constructor(
     private suspend fun currentHot(platform: SourcePlatform): List<ContentCollection> = when (platform) {
         SourcePlatform.XIMALAYA -> ximalayaRepository.hotAlbums()
         SourcePlatform.BILIBILI -> bilibiliRepository.hotAudiobooks()
-        SourcePlatform.OTHER -> otherSourcesRepository.observeFeeds().first().map { feed ->
-            ContentCollection(
-                id = RSS_PREFIX + feed.id,
-                sourceType = SourceType.RSS,
-                title = feed.title,
-                author = feed.author,
-                coverUrl = feed.coverUrl,
-                description = feed.description,
-                category = feed.pluginName ?: "RSS",
-                updatedAt = feed.updatedAt,
-                itemCount = feed.itemCount,
-                platformRef = PlatformRef("rss", feed.id)
-            )
-        }
+        // 其他来源：RSS 订阅 + 已导入插件源的分类首屏书籍
+        SourcePlatform.OTHER -> otherSourcesRepository.hotCollections()
     }
 
     private suspend fun currentSearch(platform: SourcePlatform, keyword: String): List<ContentCollection> = when (platform) {
@@ -679,13 +668,19 @@ class DiscoverViewModel @Inject constructor(
         SourcePlatform.OTHER -> otherSourcesRepository.feedItems(rawId(collectionId, RSS_PREFIX))
     }
 
-    private suspend fun resolvePlayUrl(platform: SourcePlatform, track: PlayableItem): String? = when (platform) {
+    private suspend fun resolvePlayMedia(platform: SourcePlatform, track: PlayableItem): ResolvedAudio? = when (platform) {
         SourcePlatform.XIMALAYA -> ximalayaRepository.playUrl(track.platformItemId ?: track.id)
+            ?.takeIf { it.isNotBlank() }?.let { ResolvedAudio(it) }
         SourcePlatform.BILIBILI -> bilibiliRepository.playUrl(
             rawId(track.collectionId, BILI_PREFIX),
             track.platformItemId ?: rawId(track.id, BILI_PREFIX)
-        )
-        SourcePlatform.OTHER -> track.audioUrl
+        )?.takeIf { it.isNotBlank() }?.let { ResolvedAudio(it) }
+        SourcePlatform.OTHER -> when {
+            track.id.startsWith("plugin:") -> otherSourcesRepository.resolveAudio(track)
+            else -> track.audioUrl?.takeIf { it.isNotBlank() }?.let {
+                ResolvedAudio(it, track.audioHeaders.orEmpty())
+            }
+        }
     }
 
     private fun platformOf(collectionId: String): SourcePlatform = when {
