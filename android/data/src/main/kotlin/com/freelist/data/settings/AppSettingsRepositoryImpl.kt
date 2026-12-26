@@ -20,6 +20,8 @@ import com.freelist.domain.model.ThemeColorOption
 import com.freelist.domain.repository.AppSettingsRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -32,6 +34,9 @@ private val Context.appSettingsDataStore: DataStore<Preferences> by
 class AppSettingsRepositoryImpl @Inject constructor(
     @ApplicationContext private val context: Context
 ) : AppSettingsRepository {
+
+    /** 播放时不息屏仅本次运行有效：每次冷启动都恢复默认关闭，不写入持久化偏好 */
+    private val keepScreenOnSession = MutableStateFlow(false)
 
     private object Keys {
         val DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color_enabled")
@@ -160,7 +165,7 @@ class AppSettingsRepositoryImpl @Inject constructor(
     // ---- 播放设置 ----
 
     override val playbackPreferences: Flow<PlaybackPreferences> =
-        context.appSettingsDataStore.data.map { prefs ->
+        combine(context.appSettingsDataStore.data, keepScreenOnSession) { prefs, keepScreenOn ->
             val defaults = PlaybackPreferences()
             PlaybackPreferences(
                 rewindSeconds = (prefs[Keys.REWIND_SECONDS] ?: defaults.rewindSeconds).coerceIn(1, 600),
@@ -170,7 +175,7 @@ class AppSettingsRepositoryImpl @Inject constructor(
                 skipOutroEnabled = prefs[Keys.SKIP_OUTRO_ENABLED] ?: defaults.skipOutroEnabled,
                 skipOutroSeconds = (prefs[Keys.SKIP_OUTRO_SECONDS] ?: defaults.skipOutroSeconds).coerceIn(0, 600),
                 playlistRangeSize = (prefs[Keys.PLAYLIST_RANGE_SIZE] ?: defaults.playlistRangeSize).coerceIn(5, 500),
-                keepScreenOn = prefs[Keys.KEEP_SCREEN_ON] ?: defaults.keepScreenOn,
+                keepScreenOn = keepScreenOn,
                 precacheNextCount = normalizePrecacheNextCount(prefs[Keys.PRECACHE_NEXT_COUNT] ?: defaults.precacheNextCount),
                 precacheDelayMinutes = normalizePrecacheDelayMinutes(
                     prefs[Keys.PRECACHE_DELAY_MINUTES] ?: defaults.precacheDelayMinutes
@@ -236,7 +241,9 @@ class AppSettingsRepositoryImpl @Inject constructor(
     }
 
     override suspend fun setKeepScreenOn(enabled: Boolean) {
-        context.appSettingsDataStore.edit { it[Keys.KEEP_SCREEN_ON] = enabled }
+        // 只更新本次运行的会话状态，同时清掉旧版本持久化的 true，确保关闭软件重开后默认关闭
+        keepScreenOnSession.value = enabled
+        runCatching { context.appSettingsDataStore.edit { it[Keys.KEEP_SCREEN_ON] = false } }
     }
 
     // ---- 按书籍独立保存的跳过片头 / 片尾 ----

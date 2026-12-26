@@ -2,6 +2,10 @@ package com.freelist.player.controller
 
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
@@ -15,9 +19,11 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.freelist.domain.model.PlayableItem
 import com.freelist.domain.model.PlaybackPreferences
@@ -25,6 +31,7 @@ import com.freelist.domain.model.SkipPreference
 import com.freelist.domain.model.QueueEntry
 import com.freelist.domain.repository.AppSettingsRepository
 import com.freelist.domain.repository.PlayUrlResolver
+import com.freelist.domain.repository.ResolvedAudio
 import com.freelist.player.model.PlaybackMode
 import com.freelist.player.model.PlayerState
 import com.freelist.player.model.PlayerUiState
@@ -80,7 +87,7 @@ class ExoPlayerController @Inject constructor(
     /** 底层播放器；同模块的 [PlayerService] 通过它构建 MediaSession */
     val player: ExoPlayer = buildPlayer()
 
-    private data class ResolvedUrl(val url: String, val at: Long)
+    private data class ResolvedUrl(val url: String, val headers: Map<String, String>, val at: Long)
 
     /** 惰性地址解析：把 `freelist-lazy://item?id=xxx` 换成真实可播放 URL */
     private inner class LazyUrlResolver : ResolvingDataSource.Resolver {
@@ -90,36 +97,36 @@ class ExoPlayerController @Inject constructor(
             val itemId = uri.getQueryParameter(LAZY_PARAM_ID) ?: throw IOException("惰性地址缺少条目 ID")
             val item = pendingItems[itemId]
             val cached = resolvedUrls[itemId]
-            val url = if (cached != null && System.currentTimeMillis() - cached.at < URL_CACHE_TTL_MS) {
-                cached.url
+            val resolved = if (cached != null && System.currentTimeMillis() - cached.at < URL_CACHE_TTL_MS) {
+                ResolvedAudio(cached.url, cached.headers)
             } else {
                 resolveBlocking(itemId)
             }
-            if (url.isNullOrBlank()) {
+            if (resolved == null || resolved.url.isBlank()) {
                 lastResolveFailedId = itemId
                 throw IOException("该集暂无公开播放地址：$itemId")
             }
-            val builder = dataSpec.buildUpon().setUri(Uri.parse(url))
+            val builder = dataSpec.buildUpon().setUri(Uri.parse(resolved.url))
+            val headers = mutableMapOf<String, String>()
             // B 站 CDN 校验 Referer / UA，缺失或使用 ExoPlayer UA 会返回 403；参考 abts 的流请求头
             if (item?.isBilibili() == true) {
-                builder.setHttpRequestHeaders(
-                    mapOf(
-                        "User-Agent" to BILI_WEB_USER_AGENT,
-                        "Referer" to BILI_REFERER
-                    )
-                )
+                headers["User-Agent"] = BILI_WEB_USER_AGENT
+                headers["Referer"] = BILI_REFERER
+            } else {
+                headers.putAll(resolved.headers)
             }
+            if (headers.isNotEmpty()) builder.setHttpRequestHeaders(headers)
             return builder.build()
         }
     }
 
-    private fun resolveBlocking(itemId: String): String? {
+    private fun resolveBlocking(itemId: String): ResolvedAudio? {
         val item = pendingItems[itemId] ?: return null
         val resolved = runBlocking(Dispatchers.IO) {
-            runCatching { urlResolver.resolve(item) }.getOrNull()
-        }?.takeIf { it.isNotBlank() }
+            runCatching { urlResolver.resolveAudio(item) }.getOrNull()
+        }?.takeIf { it.url.isNotBlank() }
         if (resolved != null) {
-            resolvedUrls[itemId] = ResolvedUrl(resolved, System.currentTimeMillis())
+            resolvedUrls[itemId] = ResolvedUrl(resolved.url, resolved.headers, System.currentTimeMillis())
             lastResolveFailedId = null
         }
         return resolved
@@ -163,10 +170,30 @@ class ExoPlayerController @Inject constructor(
 
     private var tickerJob: Job? = null
     private var sleepJob: Job? = null
+    private var retryJob: Job? = null
+
+    /** 用户/定时器主动暂停的意图：此时断网恢复不得自动续播 */
+    @Volatile
+    private var pausedByUser: Boolean = false
+
+    /** 网络类错误等待恢复：保持进度并自动重试，不弹“播放失败” */
+    @Volatile
+    private var waitingForNetwork: Boolean = false
+    private var retryAttempt: Int = 0
+
+    /** 最近一次有效播放位置：出错后 ExoPlayer 可能把位置归零，重试时用它恢复断点 */
+    @Volatile
+    private var lastKnownPositionMs: Long = 0L
+
+    private val connectivityManager: ConnectivityManager? by lazy {
+        context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    }
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     init {
         attachListener()
         startTicker()
+        registerNetworkCallback()
         scope.launch {
             appSettingsRepository.playbackPreferences.collect { prefs ->
                 preferences = prefs
@@ -202,7 +229,9 @@ class ExoPlayerController @Inject constructor(
             dataSourceFactory,
             LazyUrlResolver()
         )
+        // 弱网 / 断网时先由 ExoPlayer 自行重试若干次，避免短暂抖动直接变成播放失败
         val mediaSourceFactory = DefaultMediaSourceFactory(resolvingFactory)
+            .setLoadErrorHandlingPolicy(DefaultLoadErrorHandlingPolicy(LOAD_ERROR_RETRY_COUNT))
         // 音频场景：降低起播门槛让切集更快出声，同时限制最大缓冲，兼顾弱网稳定性与内存占用
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
@@ -229,27 +258,56 @@ class ExoPlayerController @Inject constructor(
     private fun attachListener() {
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
-                if (player.playerError != null) {
-                    snapshot(state = PlayerState.ERROR)
+                val error = player.playerError
+                if (error != null) {
+                    if (shouldWaitForNetwork(error)) {
+                        beginWaitingForNetwork()
+                    } else if (!waitingForNetwork) {
+                        snapshot(state = PlayerState.ERROR)
+                    }
+                    return
+                }
+                if (waitingForNetwork && playbackState != Player.STATE_READY) {
+                    snapshot(state = PlayerState.BUFFERING, clearError = true)
                     return
                 }
                 when (playbackState) {
                     Player.STATE_ENDED -> {
-                        if (_state.value.sleepTimer is SleepTimer.UntilEnd) clearSleepTimer()
+                        if (_state.value.sleepTimer is SleepTimer.UntilEnd ||
+                            _state.value.sleepTimer is SleepTimer.EpisodeCountdown
+                        ) clearSleepTimer()
                         snapshot(state = PlayerState.COMPLETED)
                     }
-                    else -> snapshot(
-                        state = mapPlayerState(playbackState, player.isPlaying),
-                        clearError = playbackState == Player.STATE_READY
-                    )
+                    else -> {
+                        if (playbackState == Player.STATE_READY) finishNetworkWaiting()
+                        snapshot(
+                            state = mapPlayerState(playbackState, player.isPlaying),
+                            clearError = playbackState == Player.STATE_READY
+                        )
+                    }
                 }
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
-                if (player.playerError != null) return
+                val error = player.playerError
+                if (isPlaying) {
+                    lastKnownPositionMs = runCatching { player.currentPosition }.getOrDefault(lastKnownPositionMs)
+                        .coerceAtLeast(0L)
+                    finishNetworkWaiting()
+                    snapshot(state = PlayerState.PLAYING, clearError = true)
+                    return
+                }
+                if (waitingForNetwork) {
+                    snapshot(state = PlayerState.BUFFERING, clearError = true)
+                    return
+                }
+                if (error != null) {
+                    if (shouldWaitForNetwork(error)) beginWaitingForNetwork()
+                    return
+                }
                 snapshot(
-                    state = if (isPlaying) PlayerState.PLAYING else mapPlayerState(player.playbackState, false),
-                    clearError = isPlaying
+                    state = mapPlayerState(player.playbackState, false),
+                    clearError = false
                 )
             }
 
@@ -260,14 +318,28 @@ class ExoPlayerController @Inject constructor(
                     currentIndex = index
                     currentItem = playlist[index]
                 }
-                if (currentItem?.id != previousId) resetAutoSkip()
-                handleEpisodeCountdownTimer()
+                if (currentItem?.id != previousId) {
+                    resetAutoSkip()
+                    lastKnownPositionMs = 0L
+                }
+                // 只有自然播完切集才消耗“按集定时”，切集 / 恢复播放列表 / 拖动定位都不应误暂停
+                if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
+                    handleEpisodeCountdownTimer()
+                }
                 snapshot()
             }
 
             override fun onPlayerError(error: PlaybackException) {
                 Timber.e(error, "ExoPlayer playback error: %s", error.errorCodeName)
-                snapshot(state = PlayerState.ERROR, error = friendlyError(error))
+                val errorPosition = runCatching { player.currentPosition }.getOrDefault(0L)
+                if (errorPosition > 0L) lastKnownPositionMs = errorPosition
+                if (shouldWaitForNetwork(error)) {
+                    beginWaitingForNetwork()
+                } else {
+                    waitingForNetwork = false
+                    retryJob?.cancel()
+                    snapshot(state = PlayerState.ERROR, error = friendlyError(error))
+                }
             }
         })
     }
@@ -285,6 +357,9 @@ class ExoPlayerController @Inject constructor(
                 val active = (playbackState == Player.STATE_READY && player.isPlaying) ||
                     playbackState == Player.STATE_BUFFERING
                 if (!active) continue
+                lastKnownPositionMs = runCatching { player.currentPosition }
+                    .getOrDefault(lastKnownPositionMs)
+                    .coerceAtLeast(0L)
                 handleAutoSkip()
                 handleUntilEndTimer()
                 snapshot()
@@ -392,7 +467,7 @@ class ExoPlayerController @Inject constructor(
         val stopAtEnd = timer is SleepTimer.UntilEnd ||
             (timer is SleepTimer.EpisodeCountdown && timer.episodesLeft <= 1)
         if (stopAtEnd) {
-            runCatching { player.pause() }
+            pauseForStop()
             clearSleepTimer()
             snapshot(state = PlayerState.PAUSED)
             return
@@ -430,7 +505,7 @@ class ExoPlayerController @Inject constructor(
         val timer = _state.value.sleepTimer as? SleepTimer.EpisodeCountdown ?: return
         val left = timer.episodesLeft - 1
         if (left <= 0) {
-            runCatching { player.pause() }
+            pauseForStop()
             clearSleepTimer()
             snapshot(state = PlayerState.PAUSED)
         } else {
@@ -452,7 +527,7 @@ class ExoPlayerController @Inject constructor(
         // 高倍速时两次 tick 之间内容位置前进更多，窗口随之放大
         val window = (speed * TICK_MS * 1.6f).toLong().coerceAtLeast(500L)
         if (duration - position <= window) {
-            runCatching { player.pause() }
+            pauseForStop()
             clearSleepTimer()
             snapshot(state = PlayerState.PAUSED)
         }
@@ -477,9 +552,12 @@ class ExoPlayerController @Inject constructor(
         }
         // 保留全部条目：缺直链的条目由 LazyUrlResolver 在真正开播时按内容源惰性解析，
         // 不再按 audioUrl 是否为空过滤播放列表（否则 B 站分 P / 喜马拉雅付费声音只会剩 1 集）。
+        cancelNetworkWaiting()
+        pausedByUser = false
         playlist = items
         currentIndex = startIndex.coerceIn(0, items.lastIndex)
         currentItem = playlist[currentIndex]
+        lastKnownPositionMs = resumePositionMs.coerceAtLeast(0L)
         resetAutoSkip()
         lastResolveFailedId = null
         pendingItems.clear()
@@ -499,8 +577,11 @@ class ExoPlayerController @Inject constructor(
 
     override fun playAt(index: Int, resumePositionMs: Long) {
         if (index !in playlist.indices) return
+        cancelNetworkWaiting()
+        pausedByUser = false
         currentIndex = index
         currentItem = playlist[index]
+        lastKnownPositionMs = resumePositionMs.coerceAtLeast(0L)
         resetAutoSkip()
         val startPositionMs = resumePositionMs.coerceAtLeast(0L)
         if (player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_ENDED) {
@@ -516,8 +597,21 @@ class ExoPlayerController @Inject constructor(
 
     override fun play() {
         if (playlist.isEmpty() || currentIndex !in playlist.indices) return
+        val st = _state.value.state
+        if (st == PlayerState.ERROR) {
+            retry()
+            return
+        }
+        if (waitingForNetwork) {
+            // 用户主动点播放：立即尝试恢复，不再等退避计时
+            pausedByUser = false
+            retryFromNetworkWaiting(force = true)
+            return
+        }
+        pausedByUser = false
         if (player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_ENDED) {
-            player.seekTo(currentIndex, 0L)
+            val resumeAt = if (player.playbackState == Player.STATE_ENDED) 0L else lastKnownPositionMs.coerceAtLeast(0L)
+            player.seekTo(currentIndex, resumeAt)
             resetAutoSkip()
             player.prepare()
             ensureServiceStarted()
@@ -526,11 +620,17 @@ class ExoPlayerController @Inject constructor(
     }
 
     override fun pause() {
+        pausedByUser = true
+        cancelNetworkWaiting()
         player.pause()
+        if (_state.value.state == PlayerState.BUFFERING) {
+            snapshot(state = PlayerState.PAUSED, clearError = true)
+        }
     }
 
     override fun togglePlayPause() {
-        if (player.isPlaying) {
+        val playback = player
+        if (playback.isPlaying || (waitingForNetwork && !pausedByUser)) {
             pause()
         } else {
             val st = _state.value.state
@@ -548,6 +648,7 @@ class ExoPlayerController @Inject constructor(
         // 用户手动定位后不再对当前条目自动跳片头 / 片尾
         introSkippedForItem = true
         outroSkippedForItem = false
+        lastKnownPositionMs = target
         player.seekTo(target)
         _state.value = _state.value.copy(positionMs = target)
     }
@@ -559,6 +660,7 @@ class ExoPlayerController @Inject constructor(
             if (duration > 0L) it.coerceAtMost(duration) else it
         }
         introSkippedForItem = true
+        lastKnownPositionMs = target
         player.seekTo(target)
         snapshot()
     }
@@ -568,6 +670,7 @@ class ExoPlayerController @Inject constructor(
         val target = (player.currentPosition - step).coerceAtLeast(0L)
         // 用户主动快退到片头内时尊重用户意图，不再自动跳片头
         introSkippedForItem = true
+        lastKnownPositionMs = target
         player.seekTo(target)
         snapshot()
     }
@@ -697,7 +800,7 @@ class ExoPlayerController @Inject constructor(
                     while (isActive) {
                         val remaining = deadline - System.currentTimeMillis()
                         if (remaining <= 0L) {
-                            player.pause()
+                            pauseForStop()
                             snapshot(
                                 state = PlayerState.PAUSED,
                                 sleepTimer = null,
@@ -715,8 +818,15 @@ class ExoPlayerController @Inject constructor(
 
     override fun retry() {
         if (playlist.isEmpty() || currentIndex !in playlist.indices) return
+        val wasError = _state.value.state == PlayerState.ERROR
+        pausedByUser = false
+        cancelNetworkWaiting()
         resetAutoSkip()
         snapshot(state = PlayerState.LOADING, clearError = true)
+        val failedAt = lastKnownPositionMs.coerceAtLeast(0L)
+        if (player.playbackState == Player.STATE_IDLE || player.playbackState == Player.STATE_ENDED || wasError) {
+            runCatching { player.seekTo(currentIndex, failedAt) }
+        }
         player.prepare()
         player.play()
         ensureServiceStarted()
@@ -725,6 +835,8 @@ class ExoPlayerController @Inject constructor(
     override fun release() {
         tickerJob?.cancel()
         sleepJob?.cancel()
+        retryJob?.cancel()
+        unregisterNetworkCallback()
         scope.cancel()
         runCatching { player.release() }
         queue.clear()
@@ -743,6 +855,138 @@ class ExoPlayerController @Inject constructor(
     private fun clearSleepTimer() {
         sleepJob?.cancel()
         sleepJob = null
+    }
+
+    /** 定时到点 / 片尾停止等由播放器自身发起的暂停：不触发断网自动续播 */
+    private fun pauseForStop() {
+        pausedByUser = true
+        cancelNetworkWaiting()
+        runCatching { player.pause() }
+    }
+
+    private fun shouldWaitForNetwork(error: PlaybackException): Boolean {
+        if (pausedByUser) return false
+        if (lastResolveFailedId != null && lastResolveFailedId == currentItem?.id) return false
+        return isTransientNetworkError(error)
+    }
+
+    private fun isTransientNetworkError(error: PlaybackException): Boolean {
+        return when (error.errorCode) {
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_TIMEOUT,
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED -> true
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> {
+                val cause = error.cause
+                val code = (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+                code == null || code == 408 || code == 429 || code >= 500
+            }
+            else -> false
+        }
+    }
+
+    private fun beginWaitingForNetwork() {
+        if (waitingForNetwork) return
+        waitingForNetwork = true
+        retryAttempt = 0
+        retryJob?.cancel()
+        snapshot(state = PlayerState.BUFFERING, clearError = true)
+        scheduleNetworkRetry()
+    }
+
+    private fun scheduleNetworkRetry() {
+        retryJob?.cancel()
+        retryJob = scope.launch {
+            while (isActive && waitingForNetwork) {
+                val delayMs = minOf(NETWORK_RETRY_MAX_DELAY_MS, NETWORK_RETRY_BASE_DELAY_MS shl retryAttempt.coerceAtMost(4))
+                delay(delayMs)
+                if (!waitingForNetwork) break
+                retryAttempt++
+                if (!isNetworkAvailable()) continue
+                retryFromNetworkWaiting(force = false)
+                if (!waitingForNetwork) break
+            }
+        }
+    }
+
+    private fun retryFromNetworkWaiting(force: Boolean) {
+        if (!waitingForNetwork) return
+        if (!force && !isNetworkAvailable()) return
+        if (playlist.isEmpty() || currentIndex !in playlist.indices) {
+            cancelNetworkWaiting()
+            return
+        }
+        waitingForNetwork = false
+        retryJob?.cancel()
+        retryJob = null
+        retryAttempt = 0
+        val resumeAt = lastKnownPositionMs.coerceAtLeast(0L)
+        runCatching {
+            player.seekTo(currentIndex, resumeAt)
+            player.prepare()
+            player.play()
+        }.onFailure {
+            waitingForNetwork = true
+            scheduleNetworkRetry()
+            return
+        }
+        snapshot(state = PlayerState.LOADING, clearError = true)
+        ensureServiceStarted()
+    }
+
+    private fun finishNetworkWaiting() {
+        if (waitingForNetwork) {
+            waitingForNetwork = false
+            retryJob?.cancel()
+            retryJob = null
+            retryAttempt = 0
+        }
+    }
+
+    private fun cancelNetworkWaiting() {
+        waitingForNetwork = false
+        retryJob?.cancel()
+        retryJob = null
+        retryAttempt = 0
+    }
+
+    private fun isNetworkAvailable(): Boolean {
+        val cm = connectivityManager ?: return true
+        return runCatching {
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        }.getOrDefault(true)
+    }
+
+    private fun registerNetworkCallback() {
+        val cm = connectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                if (!waitingForNetwork) return
+                scope.launch {
+                    if (waitingForNetwork && !pausedByUser && isNetworkAvailable()) {
+                        retryFromNetworkWaiting(force = true)
+                    }
+                }
+            }
+        }
+        networkCallback = callback
+        runCatching {
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(request, callback)
+        }.onFailure {
+            Timber.w(it, "网络状态监听注册失败，改用退避重试")
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val cm = connectivityManager ?: return
+        val callback = networkCallback ?: return
+        networkCallback = null
+        runCatching { cm.unregisterNetworkCallback(callback) }
     }
 
     private fun currentDuration(): Long {
@@ -804,7 +1048,7 @@ class ExoPlayerController @Inject constructor(
         val localFile = audioUrl?.takeIf { it.isNotBlank() && it.isLocalMediaUri() }?.let { Uri.parse(it) }
         val uri = when {
             localFile != null -> localFile
-            isBilibili() || isXimalaya() -> lazyUri(id)
+            isBilibili() || isXimalaya() || isPlugin() -> lazyUri(id)
             else -> audioUrl?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) } ?: lazyUri(id)
         }
         return MediaItem.Builder()
@@ -818,7 +1062,7 @@ class ExoPlayerController @Inject constructor(
     private fun PlayableItem.requiresLazyResolution(): Boolean {
         val url = audioUrl
         if (!url.isNullOrBlank() && url.isLocalMediaUri()) return false
-        return isBilibili() || isXimalaya() || url.isNullOrBlank()
+        return isBilibili() || isXimalaya() || isPlugin() || url.isNullOrBlank()
     }
 
     /** 惰性解析占位 URI：真正的播放地址在 DataSource 打开时由 [LazyUrlResolver] 解析 */
@@ -827,6 +1071,9 @@ class ExoPlayerController @Inject constructor(
 
     private fun PlayableItem.isXimalaya(): Boolean =
         collectionId.startsWith(XIMALAYA_PREFIX) || id.startsWith(XIMALAYA_PREFIX)
+
+    /** 插件源条目：每次开播按章节地址现取音频与请求头（JS 插件 audio()） */
+    private fun PlayableItem.isPlugin(): Boolean = id.startsWith(PLUGIN_PREFIX)
 
     private fun String.isLocalMediaUri(): Boolean =
         startsWith("file://") || startsWith("content://")
@@ -849,10 +1096,13 @@ class ExoPlayerController @Inject constructor(
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val READ_TIMEOUT_MS = 20_000
         private const val MIN_SKIP_REMAIN_MS = 10_000L
-        private const val MIN_BUFFER_MS = 20_000
-        private const val MAX_BUFFER_MS = 50_000
+        private const val MIN_BUFFER_MS = 15_000
+        private const val MAX_BUFFER_MS = 60_000
         private const val BUFFER_FOR_PLAYBACK_MS = 1_500
-        private const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 3_000
+        private const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 4_000
+        private const val LOAD_ERROR_RETRY_COUNT = 8
+        private const val NETWORK_RETRY_BASE_DELAY_MS = 1_000L
+        private const val NETWORK_RETRY_MAX_DELAY_MS = 15_000L
 
         /** 喜马拉雅 CDN 对浏览器 UA 返回 403，ExoPlayer 风格 UA 可正常返回音频流 */
         private const val HTTP_USER_AGENT = "ExoPlayerLib/1.4.1 (Linux; Android 13) ExoPlayerLib/1.4.1"
@@ -864,5 +1114,6 @@ class ExoPlayerController @Inject constructor(
         private const val BILI_REFERER = "https://www.bilibili.com/"
         private const val BILI_PREFIX = "bili:"
         private const val XIMALAYA_PREFIX = "ximalaya:"
+        private const val PLUGIN_PREFIX = "plugin:"
     }
 }

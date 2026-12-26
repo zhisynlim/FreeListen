@@ -65,7 +65,9 @@ data class PlayableItem(
     /** 作者 / 主播（播放页与通知栏展示用） */
     val author: String? = null,
     /** 封面地址（播放页与通知栏展示用） */
-    val coverUrl: String? = null
+    val coverUrl: String? = null,
+    /** 解析音频时需要的附加请求头（插件源防盗链 / 登录 Cookie 等，不持久化） */
+    val audioHeaders: Map<String, String>? = null
 )
 
 /** 播放书签：记录某条目下的一个时间点 */
